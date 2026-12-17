@@ -94,7 +94,7 @@ else
   gh repo create "$FULL_REPO" --private --description "Disaster-recovery mirror from Gitea" >&2
 fi
 
-gh api -X PUT "repos/${FULL_REPO}/actions/permissions" -f enabled=false >/dev/null
+gh api -X PUT "repos/${FULL_REPO}/actions/permissions" -F enabled=false >/dev/null
 printf 'Disabled GitHub Actions on %s.\n' "$FULL_REPO" >&2
 
 if [[ -z "$ACTION_SHA" ]]; then
