@@ -1,0 +1,55 @@
+name: Mirror Gitea Repository to GitHub
+description: Safely mirror a Gitea branch, tags, and optional Git LFS objects to a GitHub repository.
+
+inputs:
+  target-repo:
+    description: Target GitHub repository in owner/repo format (e.g. GeWuYou/CoreGrid).
+    required: true
+  github-token:
+    description: GitHub Personal Access Token with repo (and workflow if mirroring .github/workflows) scope.
+    required: true
+  source-branch:
+    description: Source branch on origin to mirror.
+    required: false
+    default: main
+  target-branch:
+    description: Destination branch on GitHub.
+    required: false
+    default: main
+  sync-tags:
+    description: Whether to sync all refs/tags/* to GitHub.
+    required: false
+    default: "true"
+  sync-lfs:
+    description: Whether to fetch and push Git LFS objects reachable from source-branch (and tags).
+    required: false
+    default: "false"
+  source-token:
+    description: Optional Gitea token (gitea.token) used for fetching origin refs/LFS when persist-credentials is false.
+    required: false
+    default: ""
+  retry-count:
+    description: Maximum attempts for network-sensitive fetch/push operations (1-10).
+    required: false
+    default: "3"
+  force-push:
+    description: Allow non-fast-forward branch overwrite via --force-with-lease (use only for deliberate manual recovery).
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Mirror refs and optional LFS to GitHub
+      shell: bash
+      env:
+        MIRROR_TARGET_REPO: ${{ inputs.target-repo }}
+        MIRROR_GITHUB_TOKEN: ${{ inputs.github-token }}
+        MIRROR_SOURCE_BRANCH: ${{ inputs.source-branch }}
+        MIRROR_TARGET_BRANCH: ${{ inputs.target-branch }}
+        MIRROR_SYNC_TAGS: ${{ inputs.sync-tags }}
+        MIRROR_SYNC_LFS: ${{ inputs.sync-lfs }}
+        MIRROR_SOURCE_TOKEN: ${{ inputs.source-token }}
+        MIRROR_RETRY_COUNT: ${{ inputs.retry-count }}
+        MIRROR_FORCE_PUSH: ${{ inputs.force-push }}
+      run: bash "${{ github.action_path }}/scripts/mirror_to_github.sh"
