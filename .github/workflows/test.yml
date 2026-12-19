@@ -14,7 +14,23 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Check action.yml structure
+        run: |
+          python3 - <<'PY'
+          import re, yaml
+          action = yaml.safe_load(open("action.yml"))
+          inputs, outputs = action["inputs"], action["outputs"]
+          env = action["runs"]["steps"][0]["env"]
+          mapped = {re.search(r"inputs\.([a-z-]+)", v).group(1) for v in env.values()}
+          assert mapped == set(inputs), f"inputs not mapped to env: {set(inputs) ^ mapped}"
+          readme = open("README.md").read()
+          missing = [n for n in [*inputs, *outputs] if f"`{n}`" not in readme]
+          assert not missing, f"undocumented in README: {missing}"
+          print(f"action.yml OK: {len(inputs)} inputs, {len(outputs)} outputs")
+          PY
       - name: Run ShellCheck
         run: shellcheck scripts/*.sh tests/*.sh
       - name: Run offline mirror integration tests
         run: bash tests/test_mirror_to_github.sh
+      - name: Run bootstrap tests
+        run: bash tests/test_bootstrap.sh
