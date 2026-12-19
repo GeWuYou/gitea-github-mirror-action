@@ -1,35 +1,52 @@
 name: Mirror Gitea Repository to GitHub
-description: Safely mirror a Gitea branch, tags, and optional Git LFS objects to a GitHub repository.
+description: Gitea Actions only. Safely mirror Gitea branches, tags, and optional Git LFS objects to a GitHub repository.
+author: GeWuYou
 
 inputs:
   target-repo:
     description: Target GitHub repository in owner/repo format (e.g. GeWuYou/CoreGrid).
     required: true
   github-token:
-    description: GitHub Personal Access Token with repo (and workflow if mirroring .github/workflows) scope.
+    description: GitHub token allowed to push to target-repo (fine-grained PAT with Contents read/write; add Workflows read/write when mirroring .github/workflows).
     required: true
+  github-server-url:
+    description: Base URL of the target GitHub instance. Set it for GitHub Enterprise Server (e.g. https://github.example.com).
+    required: false
+    default: https://github.com
   source-branch:
-    description: Source branch on origin to mirror.
+    description: Source branch on origin to mirror. Ignored when branches is set.
     required: false
     default: main
   target-branch:
-    description: Destination branch on GitHub.
+    description: Destination branch on GitHub. Ignored when branches is set.
     required: false
     default: main
+  branches:
+    description: Optional whitespace- or comma-separated list of branches to mirror under the same names, or '*' for every branch on origin. Overrides source-branch/target-branch. Branch deletions are never propagated.
+    required: false
+    default: ""
   sync-tags:
-    description: Whether to sync all refs/tags/* to GitHub.
+    description: Whether to sync all refs/tags/* to GitHub. Tags are never deleted on GitHub.
     required: false
     default: "true"
+  force-tags:
+    description: Overwrite tags that already exist on GitHub but point to different objects (tags moved or recreated on Gitea). When false, such a conflict fails fast without retries.
+    required: false
+    default: "false"
   sync-lfs:
-    description: Whether to fetch and push Git LFS objects reachable from source-branch (and tags).
+    description: Whether to fetch and push Git LFS objects reachable from the mirrored branches (and tags).
     required: false
     default: "false"
   source-token:
-    description: Optional Gitea token (gitea.token) used for fetching origin refs/LFS when persist-credentials is false.
+    description: Gitea token used to fetch origin refs/LFS when no persisted checkout credentials exist. Defaults to the workflow job token.
+    required: false
+    default: ${{ github.token }}
+  source-url:
+    description: Optional source repository URL. When set (or when no checkout exists), the action fetches into an ephemeral bare repository so actions/checkout can be skipped. Defaults to the workflow's own repository.
     required: false
     default: ""
   retry-count:
-    description: Maximum attempts for network-sensitive fetch/push operations (1-10).
+    description: Maximum attempts for network-sensitive fetch/push operations (1-10). Push rejections are never retried.
     required: false
     default: "3"
   force-push:
@@ -37,19 +54,41 @@ inputs:
     required: false
     default: "false"
 
+outputs:
+  branch-action:
+    description: "Result for the first mirrored branch: pushed, force-pushed, up-to-date, skipped-ahead or failed."
+    value: ${{ steps.mirror.outputs.branch-action }}
+  branch-results:
+    description: Comma-separated <target-branch>=<result> pairs for every mirrored branch.
+    value: ${{ steps.mirror.outputs.branch-results }}
+  source-sha:
+    description: Source commit SHA of the first mirrored branch.
+    value: ${{ steps.mirror.outputs.source-sha }}
+  previous-target-sha:
+    description: Target SHA of the first mirrored branch before this run (empty when the branch was created).
+    value: ${{ steps.mirror.outputs.previous-target-sha }}
+  tag-count:
+    description: Number of tags synced (0 when sync-tags is false).
+    value: ${{ steps.mirror.outputs.tag-count }}
+
 runs:
   using: composite
   steps:
     - name: Mirror refs and optional LFS to GitHub
+      id: mirror
       shell: bash
       env:
         MIRROR_TARGET_REPO: ${{ inputs.target-repo }}
         MIRROR_GITHUB_TOKEN: ${{ inputs.github-token }}
+        MIRROR_GITHUB_SERVER_URL: ${{ inputs.github-server-url }}
         MIRROR_SOURCE_BRANCH: ${{ inputs.source-branch }}
         MIRROR_TARGET_BRANCH: ${{ inputs.target-branch }}
+        MIRROR_BRANCHES: ${{ inputs.branches }}
         MIRROR_SYNC_TAGS: ${{ inputs.sync-tags }}
+        MIRROR_FORCE_TAGS: ${{ inputs.force-tags }}
         MIRROR_SYNC_LFS: ${{ inputs.sync-lfs }}
         MIRROR_SOURCE_TOKEN: ${{ inputs.source-token }}
+        MIRROR_SOURCE_URL: ${{ inputs.source-url }}
         MIRROR_RETRY_COUNT: ${{ inputs.retry-count }}
         MIRROR_FORCE_PUSH: ${{ inputs.force-push }}
       run: bash "${{ github.action_path }}/scripts/mirror_to_github.sh"
