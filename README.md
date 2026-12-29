@@ -207,3 +207,7 @@ shellcheck scripts/*.sh tests/*.sh
 ```
 
 Contributor rules live in [AGENTS.md](AGENTS.md).
+
+## License
+
+Released under the [MIT License](LICENSE).
