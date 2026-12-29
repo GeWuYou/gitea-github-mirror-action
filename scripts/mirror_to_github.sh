@@ -94,6 +94,7 @@ BRANCHES_INPUT="${MIRROR_BRANCHES:-}"
 SYNC_TAGS="${MIRROR_SYNC_TAGS:-true}"
 FORCE_TAGS="${MIRROR_FORCE_TAGS:-false}"
 SYNC_LFS="${MIRROR_SYNC_LFS:-false}"
+LFS_FULL_RESYNC="${MIRROR_LFS_FULL_RESYNC:-false}"
 SOURCE_TOKEN="${MIRROR_SOURCE_TOKEN:-}"
 SOURCE_URL="${MIRROR_SOURCE_URL:-}"
 RETRY_COUNT="${MIRROR_RETRY_COUNT:-3}"
@@ -115,6 +116,7 @@ fi
 validate_bool "sync-tags" "$SYNC_TAGS"
 validate_bool "force-tags" "$FORCE_TAGS"
 validate_bool "sync-lfs" "$SYNC_LFS"
+validate_bool "lfs-full-resync" "$LFS_FULL_RESYNC"
 validate_bool "force-push" "$FORCE_PUSH"
 
 if [[ ! "$RETRY_COUNT" =~ ^[0-9]+$ ]] || (( RETRY_COUNT < 1 || RETRY_COUNT > 10 )); then
@@ -317,8 +319,119 @@ for b in "${SRC_BRANCHES[@]}"; do
   log "Resolved source ref refs/remotes/origin/${b} -> ${sha}"
 done
 
-# Optional Git LFS sync BEFORE pushing Git refs.
-if [[ "$SYNC_LFS" == "true" ]]; then
+# Inspect current target branch tips (and tags when syncing tags) before LFS work so
+# already up-to-date mirrors short-circuit cleanly and LFS only inspects delta commits.
+TARGET_HEADS="$(run_with_retry git ls-remote --heads "$TARGET_URL")" \
+  || die "failed to list branches on ${TARGET_URL}"
+
+TARGET_TAGS=""
+if [[ "$SYNC_TAGS" == "true" ]]; then
+  TARGET_TAGS="$(run_with_retry git ls-remote --tags "$TARGET_URL")" \
+    || die "failed to list tags on ${TARGET_URL}"
+fi
+
+declare -A TARGET_HEAD_MAP=()
+EXISTING_TARGET_SHAS=()
+while IFS=$'\t' read -r sha ref; do
+  [[ -n "${sha:-}" && -n "${ref:-}" ]] || continue
+  TARGET_HEAD_MAP["$ref"]="$sha"
+  if git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+    EXISTING_TARGET_SHAS+=("$sha")
+  fi
+done <<< "$TARGET_HEADS"
+
+declare -A TARGET_TAG_MAP=()
+if [[ "$SYNC_TAGS" == "true" && -n "$TARGET_TAGS" ]]; then
+  while IFS=$'\t' read -r sha ref; do
+    [[ -n "${sha:-}" && -n "${ref:-}" ]] || continue
+    [[ "$ref" == *'^{}' ]] && continue
+    TARGET_TAG_MAP["$ref"]="$sha"
+  done <<< "$TARGET_TAGS"
+fi
+
+BRANCH_PRE_ACTIONS=()
+ANY_BRANCH_NEEDS_PUSH=false
+NEEDS_FULL_LFS=false
+DELTA_RANGES=()
+DELTA_BRANCH_SHAS=()
+
+for i in "${!SRC_BRANCHES[@]}"; do
+  dst="${DST_BRANCHES[$i]}"
+  src_sha="${SRC_SHAS[$i]}"
+  target_sha="${TARGET_HEAD_MAP["refs/heads/${dst}"]:-}"
+
+  if [[ -n "$target_sha" && "$target_sha" == "$src_sha" ]]; then
+    BRANCH_PRE_ACTIONS+=("up-to-date")
+  elif [[ -n "$target_sha" && "$FORCE_PUSH" == "false" ]] \
+      && git cat-file -e "${target_sha}^{commit}" 2>/dev/null \
+      && git merge-base --is-ancestor "$src_sha" "$target_sha"; then
+    BRANCH_PRE_ACTIONS+=("skipped-ahead")
+  else
+    BRANCH_PRE_ACTIONS+=("")
+    ANY_BRANCH_NEEDS_PUSH=true
+    if [[ -z "$target_sha" ]]; then
+      NEEDS_FULL_LFS=true
+    elif git cat-file -e "${target_sha}^{commit}" 2>/dev/null; then
+      DELTA_RANGES+=("${target_sha}..${src_sha}")
+      DELTA_BRANCH_SHAS+=("$src_sha")
+    else
+      NEEDS_FULL_LFS=true
+    fi
+  fi
+done
+
+TAG_COUNT=0
+ANY_TAG_NEEDS_PUSH=false
+MISSING_OR_CHANGED_TAG_REFS=()
+if [[ "$SYNC_TAGS" == "true" ]]; then
+  mapfile -t LOCAL_TAG_LINES < <(git for-each-ref --format='%(objectname) %(refname)' refs/tags)
+  TAG_COUNT="${#LOCAL_TAG_LINES[@]}"
+  for line in "${LOCAL_TAG_LINES[@]}"; do
+    [[ -n "$line" ]] || continue
+    local_tag_sha="${line%% *}"
+    local_tag_ref="${line#* }"
+    remote_tag_sha="${TARGET_TAG_MAP["$local_tag_ref"]:-}"
+    if [[ "$remote_tag_sha" != "$local_tag_sha" ]]; then
+      ANY_TAG_NEEDS_PUSH=true
+      MISSING_OR_CHANGED_TAG_REFS+=("$local_tag_ref")
+    fi
+  done
+fi
+
+# Early short-circuit when every mirrored branch and tag already matches the target.
+if [[ "$ANY_BRANCH_NEEDS_PUSH" == "false" && "$ANY_TAG_NEEDS_PUSH" == "false" && "$LFS_FULL_RESYNC" == "false" ]]; then
+  BRANCH_RESULTS=()
+  FIRST_ACTION=""
+  FIRST_PREV=""
+  for i in "${!SRC_BRANCHES[@]}"; do
+    dst="${DST_BRANCHES[$i]}"
+    action="${BRANCH_PRE_ACTIONS[$i]}"
+    target_sha="${TARGET_HEAD_MAP["refs/heads/${dst}"]:-}"
+    if [[ "$action" == "up-to-date" ]]; then
+      log "Target branch '${dst}' is already up to date at ${SRC_SHAS[$i]}; skipping branch push."
+    else
+      log "Target branch '${dst}' (${target_sha}) is already strictly ahead of ${SRC_SHAS[$i]}; skipping out-of-order push."
+    fi
+    BRANCH_RESULTS+=("${dst}=${action}")
+    if [[ -z "$FIRST_ACTION" ]]; then
+      FIRST_ACTION="$action"
+      FIRST_PREV="$target_sha"
+    fi
+  done
+
+  RESULTS_CSV="$(IFS=,; printf '%s' "${BRANCH_RESULTS[*]}")"
+  set_output "branch-action" "$FIRST_ACTION"
+  set_output "source-sha" "${SRC_SHAS[0]}"
+  set_output "previous-target-sha" "$FIRST_PREV"
+  set_output "branch-results" "$RESULTS_CSV"
+  set_output "tag-count" "$TAG_COUNT"
+  log "Target is already up to date (branches and tags match); skipping LFS and push."
+  log "Mirror summary: target=${TARGET_REPO} source_mode=${SOURCE_MODE} branches=${RESULTS_CSV} tags=${TAG_COUNT} force_tags=${FORCE_TAGS} sync_lfs=${SYNC_LFS}"
+  log "Mirror complete."
+  exit 0
+fi
+
+ensure_git_lfs() {
   if ! command -v git-lfs >/dev/null 2>&1; then
     if [[ "$(id -u)" -eq 0 ]] && command -v apt-get >/dev/null 2>&1; then
       log "git-lfs not found; installing via apt-get..."
@@ -328,27 +441,106 @@ if [[ "$SYNC_LFS" == "true" ]]; then
       die "sync-lfs is 'true' but git-lfs is not installed and cannot be installed automatically"
     fi
   fi
-
   git lfs install --local --skip-smudge >&2
+}
 
-  LFS_REFS=("${SRC_SHAS[@]}")
-  if [[ "$SYNC_TAGS" == "true" ]]; then
-    mapfile -t TAG_REFS < <(git for-each-ref --format='%(refname)' refs/tags)
-    if (( ${#TAG_REFS[@]} > 0 )); then
-      LFS_REFS+=("${TAG_REFS[@]}")
+# Scan a set of commit revision args (e.g. old..new or commit --not base...) for Git LFS v1
+# pointer blobs introduced by those commits. Emits unique 64-hex sha256 OIDs on stdout.
+extract_delta_lfs_oids() {
+  local blob_list="${TMPDIR_WORK}/delta_blobs.txt"
+  local small_blobs="${TMPDIR_WORK}/small_blobs.txt"
+  git rev-list --objects "$@" \
+    | awk 'NF >= 2 { print $1 }' \
+    | sort -u > "$blob_list"
+  if [[ ! -s "$blob_list" ]]; then
+    return 0
+  fi
+  git cat-file --batch-check='%(objectname) %(objecttype) %(objectsize)' < "$blob_list" \
+    | awk '$2 == "blob" && $3 > 0 && $3 <= 1024 { print $1 }' > "$small_blobs"
+  if [[ ! -s "$small_blobs" ]]; then
+    return 0
+  fi
+  git cat-file --batch < "$small_blobs" | awk '
+    /^[0-9a-f]{40} blob [0-9]+$/ { in_lfs = 0; next }
+    $0 == "version https://git-lfs.github.com/spec/v1" { in_lfs = 1; next }
+    in_lfs && /^oid sha256:[0-9a-f]{64}$/ {
+      sub(/^oid sha256:/, "", $0)
+      print $0
+      in_lfs = 0
+    }
+  ' | sort -u
+}
+
+# Optional Git LFS sync BEFORE pushing Git refs.
+if [[ "$SYNC_LFS" == "true" ]]; then
+  if [[ "$LFS_FULL_RESYNC" == "true" || "$NEEDS_FULL_LFS" == "true" ]]; then
+    ensure_git_lfs
+    LFS_REFS=("${SRC_SHAS[@]}")
+    if [[ "$SYNC_TAGS" == "true" ]]; then
+      mapfile -t TAG_REFS < <(git for-each-ref --format='%(refname)' refs/tags)
+      if (( ${#TAG_REFS[@]} > 0 )); then
+        LFS_REFS+=("${TAG_REFS[@]}")
+      fi
+    fi
+    log "Fetching Git LFS objects reachable from ${#LFS_REFS[@]} ref(s) (full sync)..."
+    run_with_retry git lfs fetch --all origin "${LFS_REFS[@]}" || die "failed to fetch Git LFS objects"
+    log "Pushing Git LFS objects to ${TARGET_REPO} (full sync)..."
+    run_with_retry git lfs push --all "$TARGET_URL" "${LFS_REFS[@]}" || die "failed to push Git LFS objects"
+  else
+    DELTA_EXTRA_TAG_COMMITS=()
+    for tag_ref in "${MISSING_OR_CHANGED_TAG_REFS[@]}"; do
+      tag_commit="$(git rev-parse "${tag_ref}^{commit}" 2>/dev/null || true)"
+      if [[ -z "$tag_commit" ]]; then
+        continue
+      fi
+      covered=false
+      for existing_sha in "${EXISTING_TARGET_SHAS[@]}"; do
+        if git merge-base --is-ancestor "$tag_commit" "$existing_sha" 2>/dev/null; then
+          covered=true
+          break
+        fi
+      done
+      if [[ "$covered" == "false" ]]; then
+        for delta_sha in "${DELTA_BRANCH_SHAS[@]}"; do
+          if git merge-base --is-ancestor "$tag_commit" "$delta_sha" 2>/dev/null; then
+            covered=true
+            break
+          fi
+        done
+      fi
+      if [[ "$covered" == "false" ]]; then
+        DELTA_EXTRA_TAG_COMMITS+=("$tag_commit")
+      fi
+    done
+
+    NEW_LFS_OIDS=()
+    DELTA_COMMIT_ARGS=()
+    if (( ${#DELTA_RANGES[@]} > 0 )); then
+      DELTA_COMMIT_ARGS+=("${DELTA_RANGES[@]}")
+    fi
+    if (( ${#DELTA_EXTRA_TAG_COMMITS[@]} > 0 )); then
+      DELTA_COMMIT_ARGS+=("${DELTA_EXTRA_TAG_COMMITS[@]}")
+      if (( ${#EXISTING_TARGET_SHAS[@]} > 0 )); then
+        DELTA_COMMIT_ARGS+=(--not "${EXISTING_TARGET_SHAS[@]}")
+      fi
+    fi
+
+    if (( ${#DELTA_COMMIT_ARGS[@]} > 0 )); then
+      mapfile -t NEW_LFS_OIDS < <(extract_delta_lfs_oids "${DELTA_COMMIT_ARGS[@]}")
+    fi
+
+    if (( ${#NEW_LFS_OIDS[@]} == 0 )); then
+      log "No Git LFS pointer changes in mirrored delta; skipping git-lfs fetch/push."
+    else
+      ensure_git_lfs
+      mapfile -t DELTA_COMMITS < <(git rev-list "${DELTA_COMMIT_ARGS[@]}")
+      log "Fetching Git LFS objects for ${#NEW_LFS_OIDS[@]} new OID(s) across ${#DELTA_COMMITS[@]} delta commit(s)..."
+      run_with_retry git lfs fetch origin "${DELTA_COMMITS[@]}" || die "failed to fetch delta Git LFS objects"
+      log "Pushing ${#NEW_LFS_OIDS[@]} delta Git LFS object(s) to ${TARGET_REPO}..."
+      run_with_retry git lfs push --object-id "$TARGET_URL" "${NEW_LFS_OIDS[@]}" || die "failed to push delta Git LFS objects"
     fi
   fi
-
-  log "Fetching Git LFS objects reachable from ${#LFS_REFS[@]} ref(s)..."
-  run_with_retry git lfs fetch --all origin "${LFS_REFS[@]}" || die "failed to fetch Git LFS objects"
-
-  log "Pushing Git LFS objects to ${TARGET_REPO}..."
-  run_with_retry git lfs push --all "$TARGET_URL" "${LFS_REFS[@]}" || die "failed to push Git LFS objects"
 fi
-
-# Inspect current target branch tips for race-safe fast-forward checks.
-TARGET_HEADS="$(run_with_retry git ls-remote --heads "$TARGET_URL")" \
-  || die "failed to list branches on ${TARGET_URL}"
 
 rejection_hint() {
   if [[ "$LAST_STDERR" == *"workflow"* ]]; then

@@ -115,7 +115,8 @@ race-safe treatment; one failing branch does not stop the others, but fails the 
 | `branches` | No | `""` | Whitespace/comma-separated branches mirrored under the same names, or `*` for all. |
 | `sync-tags` | No | `"true"` | Sync all `refs/tags/*`. |
 | `force-tags` | No | `"false"` | Overwrite tags that exist on GitHub with different objects. |
-| `sync-lfs` | No | `"false"` | Fetch and push reachable Git LFS objects before pushing Git refs. |
+| `sync-lfs` | No | `"false"` | Fetch and push Git LFS objects introduced by the mirrored delta before pushing Git refs (initial push syncs full reachable LFS history). |
+| `lfs-full-resync` | No | `"false"` | Force full `--all` Git LFS fetch and push across all mirrored branches and tags instead of incremental delta sync. |
 | `source-token` | No | `${{ github.token }}` | Gitea job token for fetching `origin` refs/LFS when no persisted checkout credentials exist. |
 | `source-url` | No | `""` | Fetch from this URL in checkout-free mode instead of the workflow repository. |
 | `retry-count` | No | `"3"` | Attempts (`1..10`) with backoff (`5s -> 15s -> 30s`) for network errors. Rejections are not retried. |
