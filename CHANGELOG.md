@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented here. Versions follow semantic versioning.
 
+## v1.2.0
+
+### Added
+
+- `lfs-full-resync` input: explicit opt-in to force full `--all` Git LFS fetch and push across all
+  mirrored branches and tags when performing manual DR audits.
+
+### Changed
+
+- Inspect target branches and tags (`git ls-remote`) before Git LFS sync and short-circuit
+  immediately when all mirrored branches and tags are already up to date.
+- When `sync-lfs` is enabled on an existing mirror, scan only the mirrored commit delta for new or
+  updated Git LFS pointer OIDs and fetch/push solely those delta OIDs via `git lfs push --object-id`,
+  avoiding `O(tags * lfs)` full-history rescans on every push. Initial mirrors and
+  `lfs-full-resync: 'true'` continue to sync full reachable LFS history.
+
 ## v1.1.0
 
 ### Added

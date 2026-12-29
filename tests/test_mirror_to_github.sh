@@ -531,6 +531,114 @@ run_test_server_url_validation() {
   pass "github-server-url rejects non-https and credential-bearing URLs"
 }
 
+# 15. Early up-to-date short-circuit skips git-lfs completely
+run_test_up_to_date_shortcircuit_skips_lfs() {
+  local base
+  base="$(make_repo_pair t15)"
+  commit_file "${base}/work" a.txt c1
+  git -C "${base}/work" tag -a v0.1.0 -m "v0.1.0"
+  git -C "${base}/work" push -u origin main --tags >/dev/null 2>&1
+  mirror_in "${base}/work" MIRROR_TARGET_REPO=GeWuYou/test-repo \
+    MIRROR_TARGET_URL_OVERRIDE="file://${base}/target.git" MIRROR_SYNC_TAGS=true
+
+  # Put a failing spy git-lfs on PATH; up-to-date mirror must short-circuit without calling it.
+  local spy_bin="${base}/spy-bin"
+  local spy_log="${base}/lfs.log"
+  mkdir -p "$spy_bin"
+  cat > "${spy_bin}/git-lfs" <<SPY
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${spy_log}"
+exit 99
+SPY
+  chmod +x "${spy_bin}/git-lfs"
+
+  local out="${base}/out"
+  mirror_in "${base}/work" PATH="${spy_bin}:${PATH}" GITHUB_OUTPUT="$out" \
+    MIRROR_TARGET_REPO=GeWuYou/test-repo \
+    MIRROR_TARGET_URL_OVERRIDE="file://${base}/target.git" \
+    MIRROR_SYNC_TAGS=true MIRROR_SYNC_LFS=true MIRROR_RETRY_COUNT=1
+
+  assert_eq "branch-action=up-to-date" "$(grep '^branch-action=' "$out")" "shortcircuit branch-action"
+  assert_eq "tag-count=1" "$(grep '^tag-count=' "$out")" "shortcircuit tag-count"
+  if [[ -s "$spy_log" ]]; then
+    fail "git-lfs should not be invoked when branches and tags are already up to date"
+  fi
+  pass "up-to-date branches and tags short-circuit without invoking git-lfs"
+}
+
+# 16. Incremental LFS skips non-LFS commits, pushes only new OIDs on LFS commits, and honors lfs-full-resync
+run_test_incremental_lfs_delta() {
+  local base
+  base="$(make_repo_pair t16)"
+  local old_oid="1111111111111111111111111111111111111111111111111111111111111111"
+  local new_oid="2222222222222222222222222222222222222222222222222222222222222222"
+
+  # Commit 1 with historical LFS pointer blob + tag v0.1.0 mirrored to target
+  printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize 1234\n' "$old_oid" > "${base}/work/old.mp4"
+  git -C "${base}/work" add old.mp4
+  git -C "${base}/work" commit -m "historical lfs" >/dev/null
+  git -C "${base}/work" tag v0.1.0
+  git -C "${base}/work" push -u origin main --tags >/dev/null 2>&1
+  mirror_in "${base}/work" MIRROR_TARGET_REPO=GeWuYou/test-repo \
+    MIRROR_TARGET_URL_OVERRIDE="file://${base}/target.git" MIRROR_SYNC_TAGS=true MIRROR_SYNC_LFS=false
+
+  local spy_bin="${base}/spy-bin"
+  local spy_log="${base}/lfs.log"
+  mkdir -p "$spy_bin"
+  cat > "${spy_bin}/git-lfs" <<SPY
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "${spy_log}"
+exit 0
+SPY
+  chmod +x "${spy_bin}/git-lfs"
+
+  # Commit 2: normal code commit (no LFS pointer changes) + new tag v0.2.0
+  commit_file "${base}/work" code.txt "regular change"
+  git -C "${base}/work" tag v0.2.0
+  git -C "${base}/work" push origin main --tags >/dev/null 2>&1
+
+  mirror_in "${base}/work" PATH="${spy_bin}:${PATH}" \
+    MIRROR_TARGET_REPO=GeWuYou/test-repo \
+    MIRROR_TARGET_URL_OVERRIDE="file://${base}/target.git" \
+    MIRROR_SYNC_TAGS=true MIRROR_SYNC_LFS=true MIRROR_RETRY_COUNT=1
+
+  assert_eq "$(git -C "${base}/origin.git" rev-parse main)" "$(git -C "${base}/target.git" rev-parse main)" "non-LFS delta main SHA"
+  assert_eq "$(git -C "${base}/origin.git" rev-parse v0.2.0)" "$(git -C "${base}/target.git" rev-parse v0.2.0)" "non-LFS delta tag"
+  if [[ -s "$spy_log" ]]; then
+    fail "git-lfs should not run on non-LFS delta commits (log: $(cat "$spy_log"))"
+  fi
+
+  # Commit 3: adds a new LFS pointer blob -> must invoke push --object-id ONLY for new_oid (no --all)
+  printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize 5678\n' "$new_oid" > "${base}/work/new.mp4"
+  git -C "${base}/work" add new.mp4
+  git -C "${base}/work" commit -m "new lfs asset" >/dev/null
+  local c3_sha
+  c3_sha="$(git -C "${base}/work" rev-parse HEAD)"
+  git -C "${base}/work" push origin main >/dev/null 2>&1
+
+  mirror_in "${base}/work" PATH="${spy_bin}:${PATH}" \
+    MIRROR_TARGET_REPO=GeWuYou/test-repo \
+    MIRROR_TARGET_URL_OVERRIDE="file://${base}/target.git" \
+    MIRROR_SYNC_TAGS=true MIRROR_SYNC_LFS=true MIRROR_RETRY_COUNT=1
+
+  grep -q "^fetch origin ${c3_sha}$" "$spy_log" || fail "expected delta lfs fetch for ${c3_sha}, got: $(cat "$spy_log")"
+  grep -q "^push --object-id file://${base}/target.git ${new_oid}$" "$spy_log" || fail "expected delta lfs push --object-id ${new_oid}, got: $(cat "$spy_log")"
+  if grep -q -- "--all" "$spy_log" || grep -q "$old_oid" "$spy_log"; then
+    fail "incremental LFS must not pass --all or historical OID (got: $(cat "$spy_log"))"
+  fi
+
+  # Explicit lfs-full-resync=true forces --all even when branch/tags are up to date
+  : > "$spy_log"
+  mirror_in "${base}/work" PATH="${spy_bin}:${PATH}" \
+    MIRROR_TARGET_REPO=GeWuYou/test-repo \
+    MIRROR_TARGET_URL_OVERRIDE="file://${base}/target.git" \
+    MIRROR_SYNC_TAGS=true MIRROR_SYNC_LFS=true MIRROR_LFS_FULL_RESYNC=true MIRROR_RETRY_COUNT=1
+
+  grep -q "^fetch --all origin " "$spy_log" || fail "lfs-full-resync must call git lfs fetch --all"
+  grep -q "^push --all file://${base}/target.git " "$spy_log" || fail "lfs-full-resync must call git lfs push --all"
+  pass "incremental LFS skips non-LFS deltas, pushes only new OIDs, and supports lfs-full-resync"
+}
+
 run_test_initial_push
 run_test_fast_forward
 run_test_out_of_order_ahead
@@ -545,5 +653,7 @@ run_test_multi_branch
 run_test_checkout_free
 run_test_askpass_hosts
 run_test_server_url_validation
+run_test_up_to_date_shortcircuit_skips_lfs
+run_test_incremental_lfs_delta
 
 printf 'All %d offline mirror tests passed.\n' "$PASS_COUNT"

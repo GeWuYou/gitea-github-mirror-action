@@ -37,6 +37,10 @@ inputs:
     description: Whether to fetch and push Git LFS objects reachable from the mirrored branches (and tags).
     required: false
     default: "false"
+  lfs-full-resync:
+    description: Force full --all Git LFS fetch and push across all mirrored branches and tags instead of incremental delta LFS sync.
+    required: false
+    default: "false"
   source-token:
     description: Gitea token used to fetch origin refs/LFS when no persisted checkout credentials exist. Defaults to the workflow job token.
     required: false
@@ -87,6 +91,7 @@ runs:
         MIRROR_SYNC_TAGS: ${{ inputs.sync-tags }}
         MIRROR_FORCE_TAGS: ${{ inputs.force-tags }}
         MIRROR_SYNC_LFS: ${{ inputs.sync-lfs }}
+        MIRROR_LFS_FULL_RESYNC: ${{ inputs.lfs-full-resync }}
         MIRROR_SOURCE_TOKEN: ${{ inputs.source-token }}
         MIRROR_SOURCE_URL: ${{ inputs.source-url }}
         MIRROR_RETRY_COUNT: ${{ inputs.retry-count }}
